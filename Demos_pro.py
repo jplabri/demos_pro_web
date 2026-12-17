@@ -1,7 +1,8 @@
 import pandas as pd
 import numpy as np
 import streamlit as st
-from io import StringIO
+from io import StringIO, BytesIO
+import hashlib
 
 
 # =========================================================
@@ -196,8 +197,8 @@ class TablaVidaAragon:
         }
 
         f = {'base': 1, 'conservador': 0.5, 'nulo': 0, 'alto': 1.5}.get(escenario, 1.0)
-        mig_h = (self.df['Migraciones_Total'] * f * 5 * 0.5).tolist()
-        mig_m = (self.df['Migraciones_Total'] * f * 5 * 0.5).tolist()
+        mig_h = ((self.df['Migraciones_Total'] - self.df['Migraciones_Mujeres']) * f * 5).tolist()
+        mig_m = (self.df['Migraciones_Mujeres'] * f * 5).tolist()
 
         Sx_h = self._calcular_Sx(tabla_h)
         Sx_m = self._calcular_Sx(tabla_m)
@@ -285,6 +286,8 @@ PLANTILLA_2024 = """EDADES\tAmplitud\tPob_Total\tPob_Mujeres\tNacimientos_Total\
 80-84\t5\t41873\t24382\t0\t0\t1740\t740\t32\t44
 85+\t15\t55408\t36309\t0\t0\t7488\t4508\t62\t47"""
 
+PLANTILLA_2026 = 'EDADES\tAmplitud\tPob_Total\tPob_Mujeres\tNacimientos_Total\tNacimientos_Mujeres\tDefunciones_Total\tDefunciones_Mujeres\tMigraciones_Total\tMigraciones_Mujeres\n0\t1\t8787\t4239\t0\t0\t22\t8\t0\t0\n1-4\t4\t38021\t18461\t0\t0\t4\t3\t1031\t507\n5-9\t5\t57099\t27851\t0\t0\t2\t0\t1260\t613\n10-14\t5\t68418\t33230\t2\t2\t4\t0\t1551\t739\n15-19\t5\t74255\t35434\t149\t68\t16\t5\t2397\t998\n20-24\t5\t74961\t35301\t687\t319\t30\t9\t3215\t1180\n25-29\t5\t74638\t34694\t1404\t683\t27\t4\t3526\t1173\n30-34\t5\t76842\t36881\t2923\t1414\t29\t11\t3035\t1200\n35-39\t5\t81528\t39705\t2659\t1278\t53\t21\t2146\t892\n40-44\t5\t92164\t45161\t793\t392\t79\t27\t1939\t808\n45-49\t5\t110721\t54201\t87\t37\t162\t58\t1303\t594\n50-54\t5\t110914\t54333\t4\t2\t224\t74\t887\t416\n55-59\t5\t103288\t51338\t0\t0\t354\t133\t446\t269\n60-64\t5\t96430\t48347\t0\t0\t521\t175\t267\t164\n65-69\t5\t85317\t43826\t0\t0\t740\t256\t220\t146\n70-74\t5\t69153\t36674\t0\t0\t913\t308\t209\t142\n75-79\t5\t59964\t33125\t0\t0\t1415\t552\t119\t86\n80-84\t5\t46281\t26711\t0\t0\t1873\t838\t98\t65\n85+\t15\t54365\t35586\t0\t0\t7373\t4481\t99\t62'
+
 COLUMNAS_REQUERIDAS = [
     'EDADES', 'Amplitud', 'Pob_Total', 'Pob_Mujeres',
     'Nacimientos_Total', 'Nacimientos_Mujeres',
@@ -316,6 +319,20 @@ def normalizar_dataframe(df):
     return df
 
 
+def leer_archivo(nombre, contenido):
+    if nombre.lower().endswith('.xlsx'):
+        return normalizar_dataframe(pd.read_excel(BytesIO(contenido)))
+    try:
+        texto = contenido.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        texto = contenido.decode('cp1252')
+    for separador in ('\t', ';', ','):
+        df = pd.read_csv(StringIO(texto), sep=separador)
+        if set(COLUMNAS_REQUERIDAS).issubset(str(c).strip() for c in df.columns):
+            return normalizar_dataframe(df)
+    raise ValueError('No se reconocen las diez columnas obligatorias (CSV/TSV).')
+
+
 def descargar_csv(df):
     return df.to_csv(sep='\t', index=False).encode('utf-8')
 
@@ -335,7 +352,7 @@ st.caption('Análisis demográfico, tablas de vida y proyección por sexo')
 st.caption("Desarrollado por Jesús Platero")
 
 if 'texto_datos' not in st.session_state:
-    st.session_state.texto_datos = PLANTILLA_2024
+    st.session_state.texto_datos = PLANTILLA_2026
 if 'datos_df' not in st.session_state:
     st.session_state.datos_df = None
 if 'nombre_dataset' not in st.session_state:
@@ -348,39 +365,36 @@ with st.sidebar:
 
     plantilla = st.radio(
         'Plantilla inicial',
-        ['Aragón 2024', 'Aragón 2021'],
+        ['Aragón 2026', 'Aragón 2024', 'Aragón 2021'],
         horizontal=False
     )
 
     if st.button('Cargar plantilla seleccionada'):
-        nuevo_texto = PLANTILLA_2024 if plantilla == 'Aragón 2024' else PLANTILLA_2021
+        nuevo_texto = {'Aragón 2026': PLANTILLA_2026, 'Aragón 2024': PLANTILLA_2024, 'Aragón 2021': PLANTILLA_2021}[plantilla]
         st.session_state.texto_datos = nuevo_texto
         st.session_state.editor_area = nuevo_texto
         st.session_state.datos_df = None
         st.session_state.nombre_dataset = 'Plantilla cargada, pendiente de aplicar'
         st.rerun()
 
-    archivo = st.file_uploader('Cargar CSV o Excel', type=['csv', 'xlsx'])
-    if archivo is not None:
-        try:
-            if archivo.name.lower().endswith('.xlsx'):
-                df_archivo = pd.read_excel(archivo)
-            else:
-                contenido = archivo.getvalue().decode('utf-8')
-                try:
-                    df_archivo = pd.read_csv(StringIO(contenido), sep='\t')
-                except Exception:
-                    df_archivo = pd.read_csv(StringIO(contenido), sep=';')
-
-            df_archivo = normalizar_dataframe(df_archivo)
-            nuevo_texto = df_archivo.to_csv(sep='\t', index=False)
-            st.session_state.texto_datos = nuevo_texto
-            st.session_state.editor_area = nuevo_texto
-            st.session_state.datos_df = None
-            st.session_state.nombre_dataset = archivo.name
-            st.success('Archivo cargado en el editor.')
-        except Exception as e:
-            st.error(f'No se pudo cargar el archivo: {e}')
+    archivo = st.file_uploader('Cargar CSV, TSV o Excel', type=['csv', 'tsv', 'xlsx'])
+    if archivo is None:
+        st.session_state.huella_archivo = None
+    else:
+        contenido = archivo.getvalue()
+        huella = (archivo.name, hashlib.sha256(contenido).hexdigest())
+        if huella != st.session_state.get('huella_archivo'):
+            st.session_state.huella_archivo = huella
+            try:
+                df_archivo = leer_archivo(archivo.name, contenido)
+                nuevo_texto = df_archivo.to_csv(sep='\t', index=False)
+                st.session_state.texto_datos = nuevo_texto
+                st.session_state.editor_area = nuevo_texto
+                st.session_state.datos_df = df_archivo
+                st.session_state.nombre_dataset = archivo.name
+                st.success('Archivo cargado y aplicado correctamente.')
+            except Exception as e:
+                st.error(f'No se pudo cargar el archivo: {e}')
 
     st.divider()
 
@@ -398,6 +412,13 @@ p_editor, p_indicadores, p_tablas, p_simulacion = st.tabs([
     '🚀 Simulación'
 ])
 
+def vaciar_editor():
+    st.session_state.texto_datos = ''
+    st.session_state.editor_area = ''
+    st.session_state.datos_df = None
+    st.session_state.nombre_dataset = 'Sin datos aplicados'
+
+
 with p_editor:
     st.subheader('Editor de datos')
     st.write('Edita los datos en formato tabulado. Después pulsa **Aplicar datos**.')
@@ -412,7 +433,7 @@ with p_editor:
     with col1:
         aplicar = st.button('✅ Aplicar datos', type='primary')
     with col2:
-        limpiar_editor = st.button('🧹 Vaciar editor')
+        st.button('🧹 Vaciar editor', on_click=vaciar_editor)
 
     if aplicar:
         try:
@@ -425,13 +446,6 @@ with p_editor:
             st.dataframe(df, use_container_width=True)
         except Exception as e:
             st.error(f'Error al aplicar datos: {e}')
-
-    if limpiar_editor:
-        st.session_state.texto_datos = ''
-        st.session_state.editor_area = ''
-        st.session_state.datos_df = None
-        st.session_state.nombre_dataset = 'Sin datos aplicados'
-        st.rerun()
 
     if st.session_state.datos_df is not None:
         st.download_button(
@@ -512,7 +526,10 @@ with p_simulacion:
         with col2:
             periodos = st.number_input('Periodos de 5 años', min_value=1, max_value=10, value=3, step=1)
 
+        clave_proy = (hashlib.sha256(descargar_csv(st.session_state.datos_df)).hexdigest(), escenario, int(periodos))
         if st.button('🚀 Ejecutar proyección', type='primary'):
+            st.session_state.clave_proy = clave_proy
+        if st.session_state.get('clave_proy') == clave_proy:
             modelo = TablaVidaAragon(st.session_state.datos_df)
             proy = modelo.proyectar_poblacion_por_sexo(int(periodos), escenario)
             exT, exH, exM = modelo.calcular_esperanza_vida_directa()
