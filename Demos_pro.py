@@ -3,6 +3,7 @@ import numpy as np
 import streamlit as st
 from io import StringIO, BytesIO
 import hashlib
+import re
 
 
 # =========================================================
@@ -12,6 +13,7 @@ class TablaVidaAragon:
     def __init__(self, datos):
         self.df = pd.DataFrame(datos).copy()
         self._preparar_datos_completos()
+        self.avisos_cierre = {}
 
     def _preparar_datos_completos(self):
         df = self.df
@@ -58,7 +60,18 @@ class TablaVidaAragon:
 
         qx = (n * mx) / (1 + (n - ax) * mx)
         qx = np.clip(qx, 0, 1)
-        qx[-1] = 1.0
+        # Si el grupo abierto no tiene mortalidad estimable, reagrupar
+        # con el anterior hasta obtener exposición y defunciones positivas.
+        fin = len(n) - 1
+        while fin > 0 and (P[fin:].sum() <= 0 or D[fin:].sum() <= 0):
+            fin -= 1
+        if fin < len(n) - 1:
+            if P[fin:].sum() <= 0 or D[fin:].sum() <= 0:
+                mx[fin] = np.nan
+            mx[fin] = D[fin:].sum() / P[fin:].sum()
+            self.avisos_cierre[sexo] = f'Cierre efectivo en {str(df.EDADES.iloc[fin]).split("-")[0].rstrip("+")}+ por falta de defunciones o exposición en el último grupo.'
+        qx[fin] = 1.0
+        qx[fin+1:] = 0.0
 
         lx = [100000.0]
         for q in qx[:-1]:
@@ -69,13 +82,13 @@ class TablaVidaAragon:
 
         Lx = np.zeros_like(lx)
         for i in range(len(n)):
-            if i < len(n) - 1:
+            if i < fin:
                 Lx[i] = n[i] * lx[i + 1] + ax[i] * dx[i]
-            else:
-                Lx[i] = lx[i] / mx[i] if mx[i] > 0 else 0
+            elif i == fin:
+                Lx[i] = lx[i] / mx[i] if mx[i] > 0 else np.nan
 
         Tx = np.flip(np.cumsum(np.flip(Lx)))
-        ex = Tx / lx
+        ex = np.divide(Tx, lx, out=np.full_like(Tx, np.nan), where=lx > 0)
 
         return pd.DataFrame({
             'EDADES': df['EDADES'],
@@ -114,14 +127,20 @@ class TablaVidaAragon:
         return float(tvT.e_x.iloc[0]), float(tvH.e_x.iloc[0]), float(tvM.e_x.iloc[0])
 
     def _calcular_Sx(self, tabla):
-        lx = tabla['l_x']
-        Sx = []
-        for i in range(len(lx) - 1):
-            if lx.iloc[i] > 0:
-                Sx.append(lx.iloc[i + 1] / lx.iloc[i])
-            else:
-                Sx.append(0.0)
-        Sx.append(0.5)
+        P0 = tabla['Poblacion'].to_numpy(dtype=float)
+        D0 = tabla['Defunciones'].to_numpy(dtype=float)
+        m = np.divide(D0, P0, out=np.zeros_like(D0), where=P0>0)
+        n = tabla['n'].to_numpy(dtype=float)
+        a = tabla['ax'].to_numpy(dtype=float)
+        Sx = (1-np.clip(n*m/(1+(n-a)*m),0,1))[:-1].tolist()
+        # Retención quinquenal aproximada del grupo abierto: hazard constante.
+        P = tabla['Poblacion'].to_numpy(dtype=float)
+        D = tabla['Defunciones'].to_numpy(dtype=float)
+        j = len(P)-1
+        while j > 0 and (P[j:].sum() <= 0 or D[j:].sum() <= 0):
+            j -= 1
+        tasa = D[j:].sum()/P[j:].sum() if P[j:].sum() > 0 else 0
+        Sx.append(float(np.exp(-5*tasa)))
         return Sx
 
     def calcular_indicadores_reproductivos(self):
@@ -144,8 +163,8 @@ class TablaVidaAragon:
                 for edad in df['EDADES']:
                     if edad == '0':
                         edades_medias.append(0)
-                    elif edad == '85+':
-                        edades_medias.append(87.5)
+                    elif edad.endswith('+'):
+                        edades_medias.append(float(edad[:-1]) + 2.5)
                     else:
                         a, b = edad.split('-')
                         edades_medias.append((float(a) + float(b)) / 2)
@@ -184,8 +203,8 @@ class TablaVidaAragon:
         return TBN, TBM, TMI, pop_h, pop_m, RM, mig, crec_nat, TCN
 
     def proyectar_poblacion_por_sexo(self, periodos=4, escenario='base'):
-        tabla_h = self.calcular_tabla_vida_completa('hombres')
-        tabla_m = self.calcular_tabla_vida_completa('mujeres')
+        tabla_h = self._tabla_vida_clasica('hombres')
+        tabla_m = self._tabla_vida_clasica('mujeres')
 
         pob_h = self.df['Pob_Hombres'].tolist()
         pob_m = self.df['Pob_Mujeres'].tolist()
@@ -214,11 +233,14 @@ class TablaVidaAragon:
             new_h = [0] * len(pob_h)
             for i in range(1, len(pob_h)):
                 new_h[i] = pob_h[i - 1] * Sx_h[i - 1]
+            new_h[-1] += pob_h[-1] * Sx_h[-1]
             new_h = [new_h[i] + mig_h[i] for i in range(len(new_h))]
 
             new_m = [0] * len(pob_m)
             for i in range(1, len(pob_m)):
                 new_m[i] = pob_m[i - 1] * Sx_m[i - 1]
+
+            new_m[-1] += pob_m[-1] * Sx_m[-1]
 
             nac_total = 0
             for i in range(3, 10):
@@ -316,6 +338,16 @@ def normalizar_dataframe(df):
     for col in numericas:
         df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0)
 
+    edades = df['EDADES'].tolist()
+    if len(edades) < 4 or edades[:2] != ['0', '1-4'] or not re.fullmatch(r'\d+\+', edades[-1]):
+        raise ValueError('Se requiere 0, 1-4, grupos quinquenales y un grupo final abierto (por ejemplo 85+ o 100+).')
+    for i, edad in enumerate(edades[2:-1], start=1):
+        if edad != f'{5*i}-{5*i+4}':
+            raise ValueError(f'Intervalo inesperado: {edad}. Los grupos deben ser consecutivos.')
+    if int(edades[-1][:-1]) != 5*(len(edades)-2):
+        raise ValueError('El grupo abierto debe continuar el último intervalo cerrado.')
+    if list(df['Amplitud'].iloc[:-1]) != [1, 4] + [5]*(len(edades)-3) or df['Amplitud'].iloc[-1] <= 0:
+        raise ValueError('Amplitudes incompatibles con los grupos de edad.')
     return df
 
 
@@ -478,6 +510,9 @@ with p_indicadores:
         c5.metric('Razón masculinidad', f'{RM:.2f}')
         c6.metric('Crecimiento natural', f'{int(crec):+,}')
 
+        for aviso in modelo.avisos_cierre.values():
+            st.warning(aviso)
+
         st.markdown('### Tasas vitales')
         tasas = pd.DataFrame({
             'Indicador': ['TBN', 'TBM', 'TMI', 'TCN', 'Migración'],
@@ -505,6 +540,8 @@ with p_tablas:
         ex = exT if sexo == 'total' else exH if sexo == 'hombres' else exM
 
         st.metric(f'Esperanza de vida ({sexo})', f'{ex:.3f}')
+        if sexo in modelo.avisos_cierre:
+            st.warning(modelo.avisos_cierre[sexo])
         st.dataframe(tabla, use_container_width=True, hide_index=True)
 
         st.download_button(
