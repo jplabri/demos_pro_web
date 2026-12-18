@@ -18,7 +18,7 @@ class TablaVidaAragon:
     def _preparar_datos_completos(self):
         df = self.df
 
-        df['Pob_Hombres'] = (df['Pob_Total'] - df['Pob_Mujeres']).clip(lower=1)
+        df['Pob_Hombres'] = (df['Pob_Total'] - df['Pob_Mujeres']).clip(lower=0)
         df['Defunciones_Hombres'] = (df['Defunciones_Total'] - df['Defunciones_Mujeres']).clip(lower=0)
 
         for col in [
@@ -168,19 +168,19 @@ class TablaVidaAragon:
                         edades_medias.append(float(edad[:-1]) + 2.5)
                     else:
                         a, b = edad.split('-')
-                        edades_medias.append((float(a) + float(b)) / 2)
+                        edades_medias.append((float(a) + float(b) + 1) / 2)
 
                 Tc = sum(edades_medias[i] * lx.iloc[i] * fx[i] for i in range(len(fx))) / Ro
                 r = np.log(Ro) / Tc
                 lam = np.exp(r)
             else:
-                Tc = 0
-                r = 0
-                lam = 0
+                Tc = np.nan
+                r = np.nan
+                lam = np.nan
 
             return Ro, Tc, r, lam
         except Exception:
-            return 0, 0, 0, 0
+            return np.nan, np.nan, np.nan, np.nan
 
     def indicadores_basicos(self):
         df = self.df
@@ -204,63 +204,54 @@ class TablaVidaAragon:
         return TBN, TBM, TMI, pop_h, pop_m, RM, mig, crec_nat, TCN
 
     def proyectar_poblacion_por_sexo(self, periodos=4, escenario='base'):
-        tabla_h = self._tabla_vida_clasica('hombres')
-        tabla_m = self._tabla_vida_clasica('mujeres')
-
-        pob_h = (self.df['Pob_Inicial_Total'] - self.df['Pob_Inicial_Mujeres']).tolist() if 'Pob_Inicial_Total' in self.df else self.df['Pob_Hombres'].tolist()
-        pob_m = self.df.get('Pob_Inicial_Mujeres', self.df['Pob_Mujeres']).tolist()
-
-        proy = {
-            'total': [[h+m for h,m in zip(pob_h,pob_m)]],
-            'hombres': [pob_h.copy()],
-            'mujeres': [pob_m.copy()]
-        }
-
-        f = {'base': 1, 'conservador': 0.5, 'nulo': 0, 'alto': 1.5}.get(escenario, 1.0)
-        mig_h = ((self.df['Migraciones_Total'] - self.df['Migraciones_Mujeres']) * f * 5).tolist()
-        mig_m = (self.df['Migraciones_Mujeres'] * f * 5).tolist()
-
-        Sx_h = self._calcular_Sx(tabla_h)
-        Sx_m = self._calcular_Sx(tabla_m)
-
-        fx = []
-        for i in range(len(self.df)):
-            if self.df['Pob_Mujeres'].iloc[i] > 0:
-                fx.append(self.df['Nacimientos_Mujeres'].iloc[i] / self.df['Pob_Mujeres'].iloc[i] * self.df['Amplitud'].iloc[i])
-            else:
-                fx.append(0)
-
-        for _ in range(periodos):
-            new_h = [0] * len(pob_h)
-            for i in range(1, len(pob_h)):
-                new_h[i] = pob_h[i - 1] * Sx_h[i - 1]
-            new_h[-1] += pob_h[-1] * Sx_h[-1]
-            new_h = [new_h[i] + mig_h[i] for i in range(len(new_h))]
-
-            new_m = [0] * len(pob_m)
-            for i in range(1, len(pob_m)):
-                new_m[i] = pob_m[i - 1] * Sx_m[i - 1]
-
-            new_m[-1] += pob_m[-1] * Sx_m[-1]
-
-            nac_total = 0
-            for i in range(3, 10):
-                if i < len(pob_m):
-                    nac_total += pob_m[i] * fx[i]
-
-            new_h[0] = nac_total * 0.51 * Sx_h[0]
-            new_m[0] = nac_total * 0.49 * Sx_m[0]
-            new_m = [new_m[i] + mig_m[i] for i in range(len(new_m))]
-
-            total = [new_h[i] + new_m[i] for i in range(len(new_h))]
-
-            pob_h = new_h
-            pob_m = new_m
-
-            proy['hombres'].append(pob_h)
-            proy['mujeres'].append(pob_m)
-            proy['total'].append(total)
-
+        # Pasos anuales por edades simples aproximadas; salida quinquenal.
+        df = self.df
+        a = np.array([int(re.match(r'\d+', e).group()) for e in df.EDADES])
+        limite = a[-1]
+        if limite < 50:
+            raise ValueError('La simulación requiere edades fértiles completas.')
+        grupos = np.searchsorted(a, np.arange(limite+1), side='right')-1
+        anchos = np.bincount(grupos)
+        def expandir(v):
+            return np.asarray(v, float)[grupos]/anchos[grupos]
+        def agrupar(v):
+            return np.bincount(grupos, weights=v, minlength=len(a)).tolist()
+        t = df.get('Pob_Inicial_Total', df.Pob_Total)
+        m = df.get('Pob_Inicial_Mujeres', df.Pob_Mujeres)
+        h, m = expandir(t-m), expandir(m)
+        proy = {'hombres':[agrupar(h)], 'mujeres':[agrupar(m)], 'total':[agrupar(h+m)]}
+        f = {'base':1., 'conservador':.5, 'nulo':0., 'alto':1.5}[escenario]
+        mh = expandir(df.Migraciones_Total-df.Migraciones_Mujeres)*f
+        mm = expandir(df.Migraciones_Mujeres)*f
+        def supervivencia(sexo):
+            tv = self._tabla_vida_clasica(sexo)
+            q = tv.qx.to_numpy().copy()
+            cierre = np.flatnonzero(q==1)
+            j = cierre[0] if len(cierre) else len(a)-1
+            S = np.maximum(0,1-q)**(1/df.Amplitud.to_numpy())
+            # Grupo abierto (o cierre adelantado): riesgo constante.
+            S[j:] = np.exp(-tv.mx.iloc[j])
+            if not np.isfinite(S).all():
+                raise ValueError('Mortalidad insuficiente para simular.')
+            return S[grupos]
+        sh, sm = supervivencia('hombres'), supervivencia('mujeres')
+        P = df.Pob_Mujeres.to_numpy(float)
+        # Tasas por edad materna y sexo del recién nacido.
+        bh = np.divide(df.Nacimientos_Total-df.Nacimientos_Mujeres,P,out=np.zeros(len(a)),where=P>0)[grupos]
+        bm = np.divide(df.Nacimientos_Mujeres,P,out=np.zeros(len(a)),where=P>0)[grupos]
+        def avanzar(x,S):
+            y = np.zeros_like(x); y[1:] = x[:-1]*S[:-1]; y[-1] += x[-1]*S[-1]; return y
+        self.ajuste_migratorio = 0.
+        for year in range(1,5*periodos+1):
+            nh,nm = avanzar(h,sh),avanzar(m,sm)
+            exposicion = (m+nm)/2
+            nh[0] = np.dot(exposicion,bh)*np.sqrt(sh[0])
+            nm[0] = np.dot(exposicion,bm)*np.sqrt(sm[0])
+            nh += mh; nm += mm
+            self.ajuste_migratorio += float(-np.minimum(nh,0).sum()-np.minimum(nm,0).sum())
+            h,m = np.maximum(nh,0),np.maximum(nm,0)
+            if year%5==0:
+                for k,v in [('hombres',h),('mujeres',m),('total',h+m)]: proy[k].append(agrupar(v))
         return proy
 
 
@@ -302,12 +293,12 @@ def estructura(df, total=None, mujeres=None):
             return x[(a>=lo)&(a<hi)].sum() if hi<=a[-1] or hi==999 else np.nan
         def r(u,v): return 100*u/v if v>0 else np.nan
         N=x.sum(); j=n(0,15); act=n(15,65); old=n(65)
-        mid=a+(w-1)/2; mid[-1]=a[-1]+2.5
+        mid=a+w/2; mid[-1]=a[-1]+2.5
         med=np.nan
         if N>0 and (x>=0).all():
             k=min(np.searchsorted(np.cumsum(x),N/2),len(x)-1)
             if k<len(x)-1 and x[k]>0: med=a[k]+w[k]*(N/2-x[:k].sum())/x[k]
-        return {'Población':N,'Edad media (aprox.)':np.dot(x,mid)/N if N>0 else np.nan,'Edad mediana (aprox.)':med,'Menores de 15 (%)':r(j,N),'Grado de juventud (0-24, %)':r(n(0,25),N),'Grado de envejecimiento (65+, %)':r(old,N),'Envejecimiento avanzado (80+, %)':r(n(80),N) if a[-1]>=80 else np.nan,'Índice de envejecimiento':r(old,j),'Sobreenvejecimiento (85+/65+)':r(n(85),old) if a[-1]>=85 else np.nan,'Dependencia juvenil':r(j,act),'Dependencia de mayores':r(old,act),'Dependencia total':r(j+old,act),'Reemplazo en edad activa (20-29/55-64)':r(n(20,30),n(55,65)),'Envejecimiento en edad activa (45-64/15-44)':r(n(45,65),n(15,45)),'Población en edad activa (%)':r(act,N)}
+        return {'Población':N,'Edad media (aprox.)':np.dot(x,mid)/N if N>0 else np.nan,'Edad mediana (aprox.)':med,'Menores de 15 (%)':r(j,N),'Grado de juventud (0-24, %)':r(n(0,25),N),'Grado de envejecimiento (65+, %)':r(old,N),'Envejecimiento avanzado (80+, %)':r(n(80),N) if a[-1]>=80 else np.nan,'Índice de envejecimiento':r(old,j),'Sobreenvejecimiento (80+/65+)':r(n(80),old) if a[-1]>=80 else np.nan,'Dependencia juvenil':r(j,act),'Dependencia de mayores':r(old,act),'Dependencia total':r(j+old,act),'Reemplazo en edad activa (20-29/55-64)':r(n(20,30),n(55,65)),'Envejecimiento en edad activa (45-64/15-44)':r(n(45,65),n(15,45)),'Población en edad activa (%)':r(act,N)}
     out=pd.DataFrame({'Total':calc(t),'Hombres':calc(t-m),'Mujeres':calc(m)})
     def ratio(u,v): return 100*u/v if v>0 else np.nan
     out.loc['Masculinidad (H/M)','Total']=ratio((t-m).sum(),m.sum())
@@ -340,7 +331,7 @@ def normalizar_dataframe(df):
     if presentes:
         for c in opc[:2]:
             df[c] = pd.to_numeric(df[c], errors='raise')
-        if df[opc[:2]].isna().any().any() or (df[opc[:2]] < 0).any().any() or (df[opc[1]] > df[opc[0]]).any():
+        if not np.isfinite(df[opc[:2]]).all().all() or (df[opc[:2]] < 0).any().any() or (df[opc[1]] > df[opc[0]]).any():
             raise ValueError('Población inicial no válida.')
         if df['Fecha_Inicial'].nunique() != 1 or pd.to_datetime(df['Fecha_Inicial'], errors='coerce').isna().any():
             raise ValueError('Fecha inicial única y válida requerida.')
@@ -348,7 +339,12 @@ def normalizar_dataframe(df):
 
     numericas = [c for c in COLUMNAS_REQUERIDAS if c != 'EDADES']
     for col in numericas:
-        df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0)
+        df[col] = pd.to_numeric(df[col], errors='raise')
+        if not np.isfinite(df[col]).all():
+            raise ValueError(f'Valores ausentes o no finitos: {col}.')
+    for k in ['Pob','Nacimientos','Defunciones']:
+        if (df[k+'_Mujeres']<0).any() or (df[k+'_Total']<df[k+'_Mujeres']).any():
+            raise ValueError(f'Efectivos incompatibles: {k}.')
 
     edades = df['EDADES'].tolist()
     if len(edades) < 4 or edades[:2] != ['0', '1-4'] or not re.fullmatch(r'\d+\+', edades[-1]):
@@ -560,9 +556,14 @@ with p_indicadores:
         st.download_button('Descargar indicadores de movimiento y esperanza de vida', descargar_csv(tasas.reset_index(names='Indicador')), 'movimiento.tsv')
 
         st.markdown('### Indicadores reproductivos')
+        edades = df.EDADES.str.extract(r'^(\d+)')[0].astype(int)
+        fx = df.Nacimientos_Total.div(df.Pob_Mujeres.replace(0,np.nan))*df.Amplitud
+        mask = (edades>=15)&(edades<50)
+        isf = fx[mask].sum(min_count=7) if edades.iloc[-1]>=50 else np.nan
+        emm = (fx[mask]*(edades[mask]+df.Amplitud[mask]/2)).sum()/isf if isf>0 else np.nan
         rep = pd.DataFrame({
-            'Indicador': ['Ro', 'Tc', 'r', 'λ'],
-            'Valor': [f'{Ro:.4f}', f'{Tc:.2f}', f'{r:.6f}', f'{lam:.6f}']
+            'Indicador': ['ISF (15-49)', 'Edad media a la maternidad (15-49)', 'Ro', 'Tc', 'r', 'λ'],
+            'Valor': [f'{isf:.3f}', f'{emm:.2f}', f'{Ro:.4f}', f'{Tc:.2f}', f'{r:.6f}', f'{lam:.6f}']
         })
         st.dataframe(rep, use_container_width=True, hide_index=True)
 
@@ -609,6 +610,8 @@ with p_simulacion:
         if st.session_state.get('clave_proy') == clave_proy:
             modelo = TablaVidaAragon(st.session_state.datos_df)
             proy = modelo.proyectar_poblacion_por_sexo(int(periodos), escenario)
+            if modelo.ajuste_migratorio > 0:
+                st.warning(f'Se han limitado salidas migratorias que excedían los efectivos disponibles: {modelo.ajuste_migratorio:,.1f} personas acumuladas.')
             exT, exH, exM = modelo.calcular_esperanza_vida_directa()
 
             filas = []
@@ -640,5 +643,5 @@ with p_simulacion:
 
 with p_metodologia:
     st.subheader("Notas metodológicas")
-    st.markdown('### Estructura y población inicial\n\nLa estructura y la población inicial de las simulaciones corresponden al 1 de enero de 2026 (España y Aragón) o de 2025 (comarca y Utiel). Las tasas vitales mantienen la población media anual. El grado de juventud es el porcentaje menor de 25 años y el de envejecimiento el porcentaje de 65 y más. Se emplea el umbral de 15 años para garantizar comparabilidad entre edades agrupadas. La edad media aproxima el grupo abierto por su límite inferior más 2,5 años; la mediana se interpola dentro del intervalo cerrado. Los indicadores de dependencia y reemplazo describen edades potencialmente activas, no actividad efectiva.')
-    st.markdown("### Datos de partida\n\nDemos Pro permite analizar la estructura demográfica de una población, calcular sus indicadores vitales, construir tablas de vida y simular su evolución futura bajo diferentes supuestos.\n\nLa aplicación incorpora datos de Aragón y España correspondientes a 2025 y de La Plana de Utiel-Requena y Utiel correspondientes a 2024. Las fuentes estadísticas son el Instituto Nacional de Estadística (INE) y el Institut Valencià d'Estadística (IVE).\n\nPara el cálculo de los indicadores anuales se utiliza la media de las poblaciones a 1 de enero de dos años consecutivos, como aproximación a la población expuesta durante el año. Los datos se organizan por sexo y grupos de edad, distinguiendo los menores de un año, el grupo de 1 a 4 años y los sucesivos intervalos quinquenales, con un grupo final abierto de 95 años y más en las tablas incorporadas.\n\nCuando no se dispone de información migratoria con el suficiente detalle por edad, se estima su distribución a partir de los perfiles disponibles, respetando los saldos anuales registrados por sexo.\n\n### Datos observados y estimados\n\nEn poblaciones pequeñas, un reducido número de nacimientos o defunciones puede provocar importantes oscilaciones de los indicadores demográficos de un año a otro, sin que necesariamente se hayan producido cambios sustanciales en las condiciones de mortalidad o fecundidad.\n\nPor este motivo, para La Plana de Utiel-Requena y Utiel se ofrecen dos bases alternativas: una con los acontecimientos observados y otra con estimaciones de mortalidad y fecundidad obtenidas mediante un modelo estadístico bayesiano.\n\nEste procedimiento combina la información demográfica de cada territorio durante el periodo 2021-2024 con los patrones de mortalidad y fecundidad del conjunto de la Comunitat Valenciana. Su finalidad es reducir la variabilidad aleatoria y obtener estimaciones más estables, teniendo en cuenta las particularidades de cada territorio.\n\nLos datos observados describen lo ocurrido durante el año, mientras que los estimados permiten aproximarnos al régimen demográfico subyacente. Ambas bases mantienen la misma población de referencia y el mismo saldo migratorio.\n\n### Indicadores demográficos\n\nLos indicadores de estructura, mortalidad y saldos se desagregan por sexo cuando procede. Los porcentajes de estructura utilizan como denominador la población del sexo correspondiente. Los nacimientos se clasifican por sexo del recién nacido; la tasa bruta de natalidad solo se calcula para el total. La mortalidad infantil por sexo utiliza los nacimientos del mismo sexo. Las tasas de mortalidad y de crecimiento natural, migratorio y demográfico utilizan la población media anual correspondiente. El saldo demográfico suma el saldo vegetativo y el migratorio y puede diferir del cambio censal; en las bases bayesianas incorpora acontecimientos estimados. La esperanza de vida a los 65 años expresa los años restantes bajo las condiciones de mortalidad del periodo. Si no existe población inicial diferenciada, la estructura utiliza la población aportada. Los valores no calculables se muestran sin dato.\n\nLas tasas brutas de natalidad y mortalidad expresan el número de nacimientos y defunciones por cada mil habitantes. Su diferencia constituye la tasa de crecimiento natural. La tasa de mortalidad infantil expresa las defunciones de menores de un año por cada mil nacimientos del periodo.\n\nLa esperanza de vida se obtiene mediante tablas de mortalidad que aplican las tasas específicas por edad a una generación hipotética de 100.000 personas. Expresa los años que viviría, por término medio, una persona si durante toda su vida estuviera sometida a las condiciones de mortalidad del periodo analizado. No constituye una predicción de la duración efectiva de su vida.\n\nLa aplicación proporciona también los siguientes indicadores reproductivos:\n\n- **Tasa neta de reproducción (Ro):** número medio de hijas por mujer, teniendo en cuenta la fecundidad y la supervivencia femenina. Un valor inferior a uno indica que no se alcanza el reemplazo generacional.\n- **Tiempo medio de generación (Tc):** aproxima la edad media a la que se produce la reproducción femenina, teniendo en cuenta la supervivencia.\n- **Tasa intrínseca de crecimiento (r):** aproxima el ritmo anual de crecimiento o disminución natural de la población a largo plazo.\n- **Factor anual de crecimiento (λ):** expresa en forma de multiplicador la tasa intrínseca de crecimiento. Un valor inferior a uno indica disminución y uno superior a uno, crecimiento.\n\nEstos indicadores reproductivos se interpretan bajo el supuesto de que se mantienen las condiciones de mortalidad y fecundidad y en ausencia de migraciones.\n\n### Simulación y escenarios migratorios\n\nLas simulaciones se realizan por sexo y grupos de edad, en periodos de cinco años, manteniendo las condiciones de mortalidad y fecundidad de la base seleccionada.\n\n| Escenario | Saldo migratorio respecto al de referencia |\n| --- | ---: |\n| Base | 100 % |\n| Conservador | 50 % |\n| Nulo | 0 % |\n| Alto | 150 % |\n\nLos escenarios multiplican el perfil migratorio por edad y sexo de la base seleccionada por el factor correspondiente. No cambian el signo de los saldos, salvo en el escenario nulo. Por tanto, si el saldo de partida es negativo, el escenario alto intensifica las pérdidas de población.\n\n### Interpretación de los resultados\n\nLas simulaciones constituyen ejercicios aproximados de evolución demográfica bajo determinados supuestos, no predicciones sobre la población futura. Su finalidad es explorar las consecuencias que tendría la continuidad de las condiciones de mortalidad, fecundidad y migración consideradas.\n\nLa aplicación permite incorporar datos de otros territorios y periodos mediante archivos Excel, CSV o texto tabulado. Para simular la evolución de una población desde una fecha concreta, es preferible utilizar como punto de partida la población observada en esa fecha.\n\nLas estimaciones obtenidas mediante Demos Pro pueden presentar pequeñas diferencias respecto a los indicadores publicados por los organismos estadísticos oficiales, derivadas de los procedimientos de cálculo, la agrupación de edades, la determinación de las poblaciones de referencia y, en su caso, los métodos de estimación estadística empleados. Los contrastes realizados con los indicadores oficiales del INE y del IVE muestran un elevado grado de concordancia. No obstante, los resultados de la aplicación tienen una finalidad analítica y no pretenden sustituir a las estadísticas oficiales.\n")
+    st.markdown('### Estructura y población inicial\n\nLa estructura y la población inicial de las simulaciones corresponden al 1 de enero de 2026 (España y Aragón) o de 2025 (comarca y Utiel). Las tasas vitales mantienen la población media anual. El grado de juventud es el porcentaje menor de 25 años y el de envejecimiento el porcentaje de 65 y más. El índice de sobreenvejecimiento expresa el porcentaje de personas de 80 y más años entre las de 65 y más, para cada sexo y para el total. Se emplea el umbral de 15 años para garantizar comparabilidad entre edades agrupadas. La edad media aproxima el grupo abierto por su límite inferior más 2,5 años; la mediana se interpola dentro del intervalo cerrado. Los indicadores de dependencia y reemplazo describen edades potencialmente activas, no actividad efectiva.')
+    st.markdown("### Datos de partida\n\nDemos Pro permite analizar la estructura demográfica de una población, calcular sus indicadores vitales, construir tablas de vida y simular su evolución futura bajo diferentes supuestos.\n\nLa aplicación incorpora datos de Aragón y España correspondientes a 2025 y de La Plana de Utiel-Requena y Utiel correspondientes a 2024. Las fuentes estadísticas son el Instituto Nacional de Estadística (INE) y el Institut Valencià d'Estadística (IVE).\n\nPara el cálculo de los indicadores anuales se utiliza la media de las poblaciones a 1 de enero de dos años consecutivos, como aproximación a la población expuesta durante el año. Los datos se organizan por sexo y grupos de edad, distinguiendo los menores de un año, el grupo de 1 a 4 años y los sucesivos intervalos quinquenales, con un grupo final abierto de 95 años y más en las tablas incorporadas.\n\nCuando no se dispone de información migratoria con el suficiente detalle por edad, se estima su distribución a partir de los perfiles disponibles, respetando los saldos anuales registrados por sexo.\n\n### Datos observados y estimados\n\nEn poblaciones pequeñas, un reducido número de nacimientos o defunciones puede provocar importantes oscilaciones de los indicadores demográficos de un año a otro, sin que necesariamente se hayan producido cambios sustanciales en las condiciones de mortalidad o fecundidad.\n\nPor este motivo, para La Plana de Utiel-Requena y Utiel se ofrecen dos bases alternativas: una con los acontecimientos observados y otra con estimaciones de mortalidad y fecundidad obtenidas mediante un modelo estadístico bayesiano.\n\nEste procedimiento combina la información demográfica de cada territorio durante el periodo 2021-2024 con los patrones de mortalidad y fecundidad del conjunto de la Comunitat Valenciana. Su finalidad es reducir la variabilidad aleatoria y obtener estimaciones más estables, teniendo en cuenta las particularidades de cada territorio.\n\nLos datos observados describen lo ocurrido durante el año, mientras que los estimados permiten aproximarnos al régimen demográfico subyacente. Ambas bases mantienen la misma población de referencia y el mismo saldo migratorio.\n\n### Indicadores demográficos\n\nLos indicadores de estructura, mortalidad y saldos se desagregan por sexo cuando procede. Los porcentajes de estructura utilizan como denominador la población del sexo correspondiente. Los nacimientos se clasifican por sexo del recién nacido; la tasa bruta de natalidad solo se calcula para el total. La mortalidad infantil por sexo utiliza los nacimientos del mismo sexo. Las tasas de mortalidad y de crecimiento natural, migratorio y demográfico utilizan la población media anual correspondiente. El saldo demográfico suma el saldo vegetativo y el migratorio y puede diferir del cambio censal; en las bases bayesianas incorpora acontecimientos estimados. La esperanza de vida a los 65 años expresa los años restantes bajo las condiciones de mortalidad del periodo. Si no existe población inicial diferenciada, la estructura utiliza la población aportada. Los valores no calculables se muestran sin dato.\n\nLas tasas brutas de natalidad y mortalidad expresan el número de nacimientos y defunciones por cada mil habitantes. Su diferencia constituye la tasa de crecimiento natural. La tasa de mortalidad infantil expresa las defunciones de menores de un año por cada mil nacimientos del periodo.\n\nLa esperanza de vida se obtiene mediante tablas de mortalidad que aplican las tasas específicas por edad a una generación hipotética de 100.000 personas. Expresa los años que viviría, por término medio, una persona si durante toda su vida estuviera sometida a las condiciones de mortalidad del periodo analizado. No constituye una predicción de la duración efectiva de su vida.\n\nLa aplicación proporciona también los siguientes indicadores reproductivos:\n\n- **Tasa neta de reproducción (Ro):** número medio de hijas por mujer, teniendo en cuenta la fecundidad y la supervivencia femenina. Un valor inferior a uno indica que no se alcanza el reemplazo generacional.\n- **Tiempo medio de generación (Tc):** aproxima la edad media a la que se produce la reproducción femenina, teniendo en cuenta la supervivencia.\n- **Tasa intrínseca de crecimiento (r):** aproxima el ritmo anual de crecimiento o disminución natural de la población a largo plazo.\n- **Factor anual de crecimiento (λ):** expresa en forma de multiplicador la tasa intrínseca de crecimiento. Un valor inferior a uno indica disminución y uno superior a uno, crecimiento.\n\nEstos indicadores reproductivos se interpretan bajo el supuesto de que se mantienen las condiciones de mortalidad y fecundidad y en ausencia de migraciones.\n\n### Simulación y escenarios migratorios\n\nLas simulaciones avanzan anualmente por edades simples aproximadas (reparto uniforme dentro de cada grupo cerrado), con resultados cada cinco años. Se aplican probabilidades anuales derivadas de las tablas de vida, fecundidad por edad materna y sexo del recién nacido, y saldos migratorios anuales al final de cada paso. El grupo abierto retiene supervivientes con riesgo constante. Los nacimientos del año se ajustan por supervivencia de medio año. Si las salidas exceden la población disponible se limitan y se muestra un aviso. Los indicadores ISF y edad media a la maternidad utilizan tasas de fecundidad de 15 a 49 años. La edad media poblacional utiliza puntos medios de intervalos de edad exacta.\n\n| Escenario | Saldo migratorio respecto al de referencia |\n| --- | ---: |\n| Base | 100 % |\n| Conservador | 50 % |\n| Nulo | 0 % |\n| Alto | 150 % |\n\nLos escenarios multiplican el perfil migratorio por edad y sexo de la base seleccionada por el factor correspondiente. No cambian el signo de los saldos, salvo en el escenario nulo. Por tanto, si el saldo de partida es negativo, el escenario alto intensifica las pérdidas de población.\n\n### Interpretación de los resultados\n\nLas simulaciones constituyen ejercicios aproximados de evolución demográfica bajo determinados supuestos, no predicciones sobre la población futura. Su finalidad es explorar las consecuencias que tendría la continuidad de las condiciones de mortalidad, fecundidad y migración consideradas.\n\nLa aplicación permite incorporar datos de otros territorios y periodos mediante archivos Excel, CSV o texto tabulado. Para simular la evolución de una población desde una fecha concreta, es preferible utilizar como punto de partida la población observada en esa fecha.\n\nLas estimaciones obtenidas mediante Demos Pro pueden presentar pequeñas diferencias respecto a los indicadores publicados por los organismos estadísticos oficiales, derivadas de los procedimientos de cálculo, la agrupación de edades, la determinación de las poblaciones de referencia y, en su caso, los métodos de estimación estadística empleados. Los contrastes realizados con los indicadores oficiales del INE y del IVE muestran un elevado grado de concordancia. No obstante, los resultados de la aplicación tienen una finalidad analítica y no pretenden sustituir a las estadísticas oficiales.\n")
