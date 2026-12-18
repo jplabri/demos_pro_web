@@ -1,6 +1,7 @@
 import pandas as pd
 import numpy as np
 import streamlit as st
+import altair as alt
 from io import StringIO, BytesIO
 import hashlib
 import re
@@ -248,12 +249,21 @@ class TablaVidaAragon:
         def avanzar(x,S):
             y = np.zeros_like(x); y[1:] = x[:-1]*S[:-1]; y[-1] += x[-1]*S[-1]; return y
         self.ajuste_migratorio = 0.
+        proy['movimiento_anual'] = []
         for year in range(1,5*periodos+1):
             nh,nm = avanzar(h,sh),avanzar(m,sm)
             exposicion = (m+nm)/2
             nh[0] = np.dot(exposicion,bh)*np.sqrt(sh[0])
             nm[0] = np.dot(exposicion,bm)*np.sqrt(sm[0])
+            inicial = float(h.sum()+m.sum())
+            nacimientos = float(np.dot(exposicion,bh)+np.dot(exposicion,bm))
+            defunciones = inicial+nacimientos-float(nh.sum()+nm.sum())
             nh += mh; nm += mm
+            ajuste = float(-np.minimum(nh,0).sum()-np.minimum(nm,0).sum())
+            saldo = float(mh.sum()+mm.sum())+ajuste
+            final = float(np.maximum(nh,0).sum()+np.maximum(nm,0).sum())
+            media = (inicial+final)/2
+            proy['movimiento_anual'].append({'Paso':year,'Población inicial':inicial,'Población final':final,'Población media':media,'Nacimientos':nacimientos,'Defunciones':defunciones,'Saldo vegetativo':nacimientos-defunciones,'Saldo migratorio':saldo,'Ajuste migratorio':ajuste,'Tasa vegetativa (‰)':1000*(nacimientos-defunciones)/media if media>0 else np.nan,'Tasa migratoria (‰)':1000*saldo/media if media>0 else np.nan})
             self.ajuste_migratorio += float(-np.minimum(nh,0).sum()-np.minimum(nm,0).sum())
             h,m = np.maximum(nh,0),np.maximum(nm,0)
             if year%5==0:
@@ -547,6 +557,27 @@ with p_editor:
             mime='text/tab-separated-values'
         )
 
+def grafico_lineas(datos, x, series, titulo, eje_x, eje_y, referencia=None, formato='.1f', originales=None):
+    largo = datos.melt(id_vars=[x], value_vars=series, var_name='Indicador', value_name='Valor')
+    if originales is not None:
+        extra = originales.melt(id_vars=[x], value_vars=series, var_name='Indicador', value_name='Valor original')
+        largo = largo.merge(extra, on=[x,'Indicador'])
+    tips = [alt.Tooltip(x+':Q', title=eje_x, format='d'), 'Indicador:N', alt.Tooltip('Valor:Q', title=eje_y, format=formato)]
+    if originales is not None: tips.append(alt.Tooltip('Valor original:Q', format=',.2f'))
+    linea = alt.Chart(largo).mark_line(point=True).encode(x=alt.X(x+':Q', title=eje_x, axis=alt.Axis(format='d', tickMinStep=1), scale=alt.Scale(zero=False)), y=alt.Y('Valor:Q', title=eje_y, scale=alt.Scale(zero=False)), color=alt.Color('Indicador:N', title='Indicador', sort=series), tooltip=tips)
+    if referencia is not None:
+        linea = alt.Chart(pd.DataFrame({'Referencia':[referencia]})).mark_rule(color='gray', strokeDash=[5,4]).encode(y='Referencia:Q') + linea
+    st.altair_chart(linea.properties(title=titulo), use_container_width=True)
+
+
+def grafico_edades(datos, series, titulo, apilado=False):
+    orden = datos['Edad'].astype(str).tolist()
+    largo = datos.melt(id_vars=['Edad'], value_vars=series, var_name='Grupo', value_name='Habitantes')
+    enc = dict(x=alt.X('Edad:N', title='Grupo de edad (años)', sort=orden), y=alt.Y('Habitantes:Q', title='Población (habitantes)', stack='zero' if apilado else None), color=alt.Color('Grupo:N', title='Grupo', sort=series), tooltip=['Edad:N','Grupo:N',alt.Tooltip('Habitantes:Q',format=',.0f')])
+    if not apilado: enc['xOffset']=alt.XOffset('Grupo:N',sort=series)
+    st.altair_chart(alt.Chart(largo).mark_bar().encode(**enc).properties(title=titulo), use_container_width=True)
+
+
 with p_estructura:
     st.subheader('Estructura demográfica')
     if st.session_state.datos_df is None:
@@ -561,7 +592,7 @@ with p_estructura:
         st.dataframe(est.style.format('{:,.1f}', na_rep='—'), use_container_width=True)
         st.download_button('Descargar indicadores de estructura', descargar_csv(est.reset_index(names='Indicador')), 'estructura.tsv')
         t=df.get('Pob_Inicial_Total',df.Pob_Total); m=df.get('Pob_Inicial_Mujeres',df.Pob_Mujeres)
-        st.bar_chart(pd.DataFrame({'Hombres':t-m,'Mujeres':m,'Edad':df.EDADES}).set_index('Edad'))
+        grafico_edades(pd.DataFrame({'Hombres':t-m,'Mujeres':m,'Edad':df.EDADES}), ['Hombres','Mujeres'], 'Población por edad y sexo')
         grupos = pd.DataFrame({'Total':t,'Hombres':t-m,'Mujeres':m})
         edades = df.EDADES.str.extract(r'^(\d+)')[0].astype(int)
         grupos['Grupo'] = pd.cut(edades, [-1,14,24,44,64,79,999], labels=['0-14','15-24','25-44','45-64','65-79','80+'])
@@ -663,10 +694,15 @@ with p_simulacion:
                 st.warning(f'Se han limitado salidas migratorias que excedían los efectivos disponibles: {modelo.ajuste_migratorio:,.1f} personas acumuladas.')
             exT, exH, exM = modelo.calcular_esperanza_vida_directa()
 
+            fecha = st.session_state.datos_df.get('Fecha_Inicial')
+            anio = pd.to_datetime(fecha.iloc[0]).year if fecha is not None else None
+            eje = 'Año de proyección' if anio is not None else 'Años desde el inicio'
+            puntos = [(anio or 0)+5*i for i in range(len(proy['total']))]
+            etiquetas = [str(x) if anio is not None else f'Año +{x}' for x in puntos]
             filas = []
             for i, total in enumerate(proy['total']):
                 filas.append({
-                    'Periodo': f'Año +{i * 5}',
+                    'Periodo': etiquetas[i],
                     'Población total': round(sum(total)),
                     'Hombres': round(sum(proy['hombres'][i])),
                     'Mujeres': round(sum(proy['mujeres'][i]))
@@ -675,14 +711,31 @@ with p_simulacion:
             df_proy = pd.DataFrame(filas)
             st.subheader('Evolución de la estructura')
             sexo_est = st.selectbox('Estructura proyectada por sexo', ['Total','Hombres','Mujeres'])
-            evol = pd.DataFrame({f'Año +{i*5}':estructura(st.session_state.datos_df, total, proy['mujeres'][i], proy['simples'][i])[sexo_est] for i,total in enumerate(proy['total'])})
+            evol = pd.DataFrame({etiquetas[i]:estructura(st.session_state.datos_df, total, proy['mujeres'][i], proy['simples'][i])[sexo_est] for i,total in enumerate(proy['total'])})
             st.dataframe(evol.style.format('{:,.1f}', na_rep='—'), use_container_width=True)
             st.download_button('Descargar evolución de estructura', descargar_csv(evol.reset_index(names='Indicador')), 'estructura_proyectada.tsv')
             st.success(f'Proyección calculada. Esperanza de vida: total {exT:.2f}, hombres {exH:.2f}, mujeres {exM:.2f}.')
             st.dataframe(df_proy, use_container_width=True, hide_index=True)
+            contexto = f'{st.session_state.nombre_dataset} · Escenario {escenario}'
+            st.caption(contexto)
             grafico_proy = df_proy[['Población total', 'Hombres', 'Mujeres']].copy()
-            grafico_proy.index = pd.Index(range(0, 5 * len(grafico_proy), 5), name='Años desde el inicio')
-            st.line_chart(grafico_proy)
+            grafico_proy[eje] = puntos
+            grafico_lineas(grafico_proy, eje, ['Población total','Hombres','Mujeres'], 'Población proyectada por sexo', eje, 'Población (habitantes)', formato=',.0f')
+            dependencia = [estructura(st.session_state.datos_df,t,proy['mujeres'][i],proy['simples'][i]).loc['Dependencia de mayores','Total'] for i,t in enumerate(proy['total'])]
+            originales = pd.DataFrame({eje:puntos,'Población total':[sum(t) for t in proy['total']],'Dependencia de mayores':dependencia})
+            series = ['Población total','Dependencia de mayores']
+            indices = originales.copy()
+            for k in series:
+                indices[k] = 100*originales[k]/originales[k].iloc[0] if originales[k].iloc[0]>0 else np.nan
+            grafico_lineas(indices,eje,series,'Evolución de la población y dependencia de mayores',eje,'Índice (año inicial = 100)',100,originales=originales)
+            st.caption('Dependencia de mayores: personas de 65 y más años por cada 100 de 16–64 años. Los valores originales se muestran al pasar el cursor.')
+            mov = pd.DataFrame(proy['movimiento_anual'])
+            eje_mov = 'Año natural' if anio is not None else 'Año de simulación'
+            mov[eje_mov] = mov.Paso+anio-1 if anio is not None else mov.Paso
+            grafico_lineas(mov,eje_mov,['Tasa vegetativa (‰)','Tasa migratoria (‰)'],'Evolución del saldo vegetativo y migratorio',eje_mov,'Tasa por 1.000 habitantes',0)
+            st.caption('Tasas anuales sobre población media proyectada. El saldo migratorio incorpora, si procede, el ajuste por salidas superiores a los efectivos disponibles.')
+            st.download_button('Descargar movimiento demográfico anual',descargar_csv(mov),'movimiento_proyectado.tsv')
+            st.download_button('Descargar población y dependencia de mayores',descargar_csv(originales),'poblacion_dependencia_proyectada.tsv')
 
             st.download_button(
                 '⬇️ Descargar proyección',
@@ -749,10 +802,10 @@ with p_nacionalidad:
     st.markdown('### Evolución de la población')
     evo = serie.groupby('Año')[['Total','Española','Extranjera']].sum()
     evo['Peso extranjera (%)'] = 100*evo.Extranjera/evo.Total
-    st.line_chart(evo[['Peso extranjera (%)']])
+    grafico_lineas(evo.reset_index(), 'Año', ['Peso extranjera (%)'], f'{nt} · {ns} · Peso de la población extranjera', 'Año (1 de enero)', 'Población extranjera (%)')
     st.dataframe(evo.style.format({'Total':'{:,.0f}','Española':'{:,.0f}','Extranjera':'{:,.0f}','Peso extranjera (%)':'{:.2f}'}), use_container_width=True)
     st.markdown('### Distribución por edad')
-    st.bar_chart(sel.set_index('Edad')[['Española','Extranjera']], stack=True)
+    grafico_edades(sel[['Edad','Española','Extranjera']], ['Española','Extranjera'], f'{nt} · {ny} · {ns} · Población por nacionalidad y edad', apilado=True)
     st.dataframe(sel[['Edad','Total','Española','Extranjera','Peso extranjera (%)','Método']].style.format({'Peso extranjera (%)':'{:.2f}'}), use_container_width=True)
     st.markdown('### Indicadores de estructura por nacionalidad')
     st.caption('Edad 15: INE observado; IVE 2021–2025 para comarca y Utiel. En 2026 el total local es observado (68542) y solo el reparto por nacionalidad se estima con Valencia. Sin dato externo, se estima un quinto de 15-19. Edades media y mediana aproximadas.')
